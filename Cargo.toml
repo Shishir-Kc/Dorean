@@ -1,39 +1,18 @@
 [package]
 name = "dorean"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-description = "A pi/opencode-style coding agent for the terminal"
-repository = "https://github.com/Shishir-Kc/Dorean"
+description = "A native Linux agentic coding editor, powered by OpenCode's free models"
 license = "MIT"
 
 [dependencies]
-async-stream = "0.3"
-async-trait = "0.1"
-bytes = "1"
-clap = { version = "4", features = ["derive"] }
-crossterm = "0.29"
-dirs = "6"
 futures-util = "0.3"
-glob = "0.3"
-libc = "0.2"
-rayon = "1"
-regex = "1"
+iced = { version = "0.14", features = ["tokio"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "signal", "sync", "io-util"] }
-
-[dev-dependencies]
-serial_test = "3"
-vt100 = "0.16"
-wiremock = "0.6"
+tokio = { version = "1", features = ["process", "time", "fs", "macros", "rt"] }
 
 [profile.release]
-lto = true
-strip = true
-
-# The profile that 'dist' will build with
-[profile.dist]
-inherits = "release"
 lto = "thin"
+strip = true
+codegen-units = 1
