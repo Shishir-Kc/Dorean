@@ -1,153 +1,253 @@
-use clap::Parser;
-use tokio::sync::broadcast;
+mod agent;
+mod tools;
+mod zen;
 
-use dorean::agent::events::AgentEvent;
-use dorean::agent::stack::StackChoice;
-use dorean::agent::{AbortHandle, Orchestrator, RunOptions};
-use dorean::cli::Cli;
-use dorean::config::Config;
-use dorean::error::{DoreanError, install_panic_handler};
+use iced::widget::{button, column, container, pick_list, row, scrollable, text, text_input};
+use iced::{Background, Border, Color, Element, Fill, Font, Task, Theme, color, theme::Palette};
+use serde_json::{Value, json};
+use std::path::PathBuf;
 
-fn main() {
-    install_panic_handler();
-    let cli = Cli::parse();
+const BG: Color = color!(0x131313);
+const SIDEBAR: Color = color!(0x0d0d0d);
+const PANEL: Color = color!(0x1c1c1c);
+const BORDER: Color = color!(0x2b2b2b);
+const MILK: Color = color!(0xece8dc);
+const MUTED: Color = color!(0x8b8880);
+const GREEN: Color = color!(0x8fbf8f);
+const RED: Color = color!(0xd98a8a);
 
-    let runtime = match tokio::runtime::Runtime::new() {
-        Ok(runtime) => runtime,
-        Err(e) => {
-            eprintln!("dorean: failed to start async runtime: {e}");
-            std::process::exit(1);
-        }
-    };
-    if let Err(e) = runtime.block_on(run(cli)) {
-        eprintln!("dorean: {e}");
-        std::process::exit(1);
-    }
-}
-
-async fn run(cli: Cli) -> Result<(), DoreanError> {
-    let mut config = Config::load()?.apply_env();
-    if let Some(provider) = cli.provider {
-        config.provider = provider;
-    }
-    if let Some(model) = cli.model.clone() {
-        config.model = Some(model);
-    }
-    if let Some(mode) = cli.permission {
-        config.permission_mode = Some(mode);
-    }
-
-    // Non-interactive catalog check (diagnostics for `/model`): prints what
-    // every provider returned, including per-provider errors, then exits.
-    if cli.list_models {
-        let fetched = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            dorean::providers::fetch_all_models(&config),
-        )
-        .await
-        .map_err(|_| {
-            DoreanError::Message(
-                "listing models timed out after 60s (check network / proxy)".to_string(),
+fn main() -> iced::Result {
+    iced::application(App::boot, App::update, App::view)
+        .title("Dorean")
+        .theme(|_: &App| {
+            Theme::custom(
+                "Dorean",
+                Palette { background: BG, text: MILK, primary: MILK, success: GREEN, warning: color!(0xd9c58a), danger: RED },
             )
-        })?;
-        print!("{}", dorean::providers::format_fetch_report(&fetched));
-        if fetched.tagged.is_empty() {
-            return Err(DoreanError::Message(
-                "no models from any provider".to_string(),
-            ));
-        }
-        return Ok(());
+        })
+        .antialiasing(true)
+        .window_size((1100.0, 720.0))
+        .run()
+}
+
+#[derive(Clone, Debug)]
+enum Message {
+    Models(Result<Vec<zen::Model>, String>),
+    Pick(zen::Model),
+    Input(String),
+    Send,
+    Stop,
+    New,
+    Agent(agent::Event),
+}
+
+struct App {
+    cwd: PathBuf,
+    models: Vec<zen::Model>,
+    model: Option<zen::Model>,
+    history: Vec<Value>, // single source of truth: the chat is rendered straight from it
+    live: String,
+    input: String,
+    status: String,
+    run: Option<iced::task::Handle>,
+    turn_start: usize,
+}
+
+impl App {
+    fn boot() -> (Self, Task<Message>) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+        let app = App {
+            history: fresh_history(&cwd),
+            cwd,
+            models: vec![],
+            model: None,
+            live: String::new(),
+            input: String::new(),
+            status: "loading free models…".into(),
+            run: None,
+            turn_start: 0,
+        };
+        (app, Task::perform(zen::free_models(), Message::Models))
     }
 
-    match &cli.message {
-        Some(message) => {
-            // Non-interactive runs default to Allow; the TUI defaults to Ask.
-            config
-                .permission_mode
-                .get_or_insert(dorean::permissions::PermissionMode::Allow);
-            let cwd = std::env::current_dir()?;
-
-            let abort = AbortHandle::new();
-            let abort_for_signal = abort.clone();
-            tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    abort_for_signal.abort();
-                }
-            });
-
-            if cli.orchestrate {
-                run_orchestrated(&config, message, &cli, &cwd, abort).await
-            } else {
-                let options = RunOptions {
-                    message,
-                    print: cli.print,
-                    resume: cli.resume,
-                    cwd,
-                    abort,
+    fn update(&mut self, msg: Message) -> Task<Message> {
+        match msg {
+            Message::Models(Ok(m)) => {
+                self.status.clear();
+                self.model = m.first().cloned();
+                self.models = m;
+            }
+            Message::Models(Err(e)) => self.status = format!("could not load models: {e}"),
+            Message::Pick(m) => self.model = Some(m),
+            Message::Input(s) => self.input = s,
+            Message::New => {
+                self.stop();
+                self.history = fresh_history(&self.cwd);
+                self.status.clear();
+            }
+            Message::Stop => {
+                self.stop();
+                self.history.truncate(self.turn_start + 1);
+            }
+            Message::Send => {
+                let Some(model) = self.model.clone().filter(|_| self.run.is_none() && !self.input.trim().is_empty())
+                else {
+                    return Task::none();
                 };
-                let summary = dorean::agent::run_once(&config, &options).await?;
-                if !cli.print && !summary.response.is_empty() {
-                    println!("{}", summary.response);
+                self.turn_start = self.history.len();
+                self.history.push(json!({"role":"user","content":self.input.trim()}));
+                self.input.clear();
+                self.status.clear();
+                let (task, handle) =
+                    Task::run(agent::run(model, self.history.clone(), self.cwd.clone()), Message::Agent).abortable();
+                self.run = Some(handle);
+                return task;
+            }
+            Message::Agent(ev) => match ev {
+                agent::Event::Delta(d) => self.live.push_str(&d),
+                agent::Event::Msg(m) => {
+                    self.live.clear();
+                    self.history.push(m);
                 }
-                if summary.aborted {
-                    eprintln!("dorean: aborted after {} turn(s)", summary.turns);
+                agent::Event::Done => self.run = None,
+                agent::Event::Error(e) => {
+                    self.stop();
+                    // Drop the partial turn (keep the prompt) so the history stays valid for the API.
+                    self.history.truncate(self.turn_start + 1);
+                    self.status = e;
                 }
-                Ok(())
+            },
+        }
+        Task::none()
+    }
+
+    fn stop(&mut self) {
+        if let Some(h) = self.run.take() {
+            h.abort();
+        }
+        self.live.clear();
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let sidebar = container(
+            column![
+                text("Dorean").size(22).color(MILK),
+                text(self.cwd.display().to_string()).size(12).color(MUTED),
+                button(text("New session").size(14)).on_press(Message::New).style(pill(PANEL, MILK)).width(Fill),
+            ]
+            .spacing(12),
+        )
+        .padding(16)
+        .width(240)
+        .height(Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(SIDEBAR)),
+            border: Border { color: BORDER, width: 1.0, ..Default::default() },
+            ..Default::default()
+        });
+
+        let mut chat = column![].spacing(14).padding(24);
+        let no_key = std::env::var_os("OPENCODE_API_KEY").is_none();
+        if self.history.len() <= 1 {
+            chat = chat.push(text("Ask anything about this project.").color(MUTED));
+            if no_key {
+                chat = chat.push(
+                    text("Set OPENCODE_API_KEY (an OpenCode Zen key) in your environment to chat; free models cost nothing.")
+                        .size(13)
+                        .color(MUTED),
+                );
             }
         }
-        None => {
-            if cli.print {
-                return Err(DoreanError::Message(
-                    "-p/--print streams a response, so it requires -m/--message".to_string(),
-                ));
+        for m in self.history.iter().skip(1) {
+            chat = chat.push(message_view(m));
+        }
+        if !self.live.is_empty() {
+            chat = chat.push(text(&self.live).color(MILK));
+        } else if self.run.is_some() {
+            chat = chat.push(text("working…").size(13).color(MUTED));
+        }
+
+        let busy = self.run.is_some();
+        let prompt = container(
+            row![
+                text_input("Ask Dorean…", &self.input).on_input(Message::Input).on_submit(Message::Send).padding(10),
+                pick_list(self.models.as_slice(), self.model.as_ref(), Message::Pick).padding(10),
+                if busy {
+                    button(text("Stop")).on_press(Message::Stop).style(pill(RED, BG)).padding(10)
+                } else {
+                    button(text("Send")).on_press(Message::Send).style(pill(MILK, BG)).padding(10)
+                },
+            ]
+            .spacing(8),
+        )
+        .padding(16);
+
+        let main = column![
+            scrollable(chat).anchor_bottom().height(Fill).width(Fill),
+            text(&self.status).color(RED).size(13),
+            prompt,
+        ]
+        .padding(iced::Padding::ZERO.bottom(0));
+
+        row![sidebar, container(main).width(Fill).height(Fill)].into()
+    }
+}
+
+fn fresh_history(cwd: &std::path::Path) -> Vec<Value> {
+    vec![json!({"role":"system","content":format!(
+        "You are Dorean, a coding agent inside a desktop editor. The project directory is {}. \
+         Use the tools to read, edit and run things; prefer `edit` for small changes. Be concise.",
+        cwd.display())})]
+}
+
+fn message_view(m: &Value) -> Element<'_, Message> {
+    let content = m["content"].as_str().unwrap_or("");
+    match m["role"].as_str() {
+        Some("user") => container(text(content).color(MILK))
+            .padding(12)
+            .width(Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(PANEL)),
+                border: Border { color: BORDER, width: 1.0, radius: 8.into() },
+                ..Default::default()
+            })
+            .into(),
+        Some("tool") => {
+            let lines: Vec<&str> = content.lines().collect();
+            let mut col = column![].spacing(1);
+            for l in lines.iter().take(30) {
+                let c = match l.chars().next() {
+                    Some('+') => GREEN,
+                    Some('-') => RED,
+                    _ => MUTED,
+                };
+                col = col.push(text(*l).font(Font::MONOSPACE).size(13).color(c));
             }
-            if cli.orchestrate || cli.stack.is_some() || cli.auto_stack {
-                return Err(DoreanError::Message(
-                    "--orchestrate requires -m/--message (the interactive orchestrator \
-                     arrives with the chat UI)"
-                        .to_string(),
-                ));
+            if lines.len() > 30 {
+                col = col.push(text(format!("… {} more lines", lines.len() - 30)).size(12).color(MUTED));
             }
-            dorean::tui::run(&config, cli.resume).await
+            container(col).padding([0, 12]).into()
+        }
+        _ => {
+            let mut col = column![].spacing(6);
+            if !content.is_empty() {
+                col = col.push(text(content).color(MILK));
+            }
+            for c in m["tool_calls"].as_array().into_iter().flatten() {
+                let args = c["function"]["arguments"].as_str().unwrap_or("").replace('\n', " ");
+                let args: String = args.chars().take(100).collect();
+                col = col.push(text(format!("▸ {} {args}", c["function"]["name"].as_str().unwrap_or(""))).size(13).color(MUTED));
+            }
+            col.into()
         }
     }
 }
 
-/// Orchestrated pipeline: pick stack, write the plan, run sub-agents in
-/// parallel, print events as they stream.
-async fn run_orchestrated(
-    config: &Config,
-    message: &str,
-    cli: &Cli,
-    cwd: &std::path::Path,
-    abort: AbortHandle,
-) -> Result<(), DoreanError> {
-    let (tx, _) = broadcast::channel::<AgentEvent>(256);
-    let mut rx = tx.subscribe();
-    tokio::spawn(async move {
-        while let Ok(event) = rx.recv().await {
-            eprintln!("{}", event.render());
-        }
-    });
-
-    let choice = if let Some(stack) = &cli.stack {
-        StackChoice::Named(stack.clone())
-    } else if cli.auto_stack {
-        StackChoice::Auto
-    } else {
-        StackChoice::Prompt
-    };
-
-    let orchestrator = Orchestrator::new(
-        config.clone(),
-        cwd.to_path_buf(),
-        abort,
-        tx,
-        cli.resume,
-        config.sub_agent_rounds,
-    );
-
-    let summary = orchestrator.run(message, &choice, None).await?;
-    print!("{}", dorean::agent::orchestrator::render_summary(&summary));
-    Ok(())
+fn pill(bg: Color, fg: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| button::Style {
+        background: Some(Background::Color(Color { a: if matches!(status, button::Status::Hovered) { 0.85 } else { 1.0 }, ..bg })),
+        text_color: fg,
+        border: Border { color: BORDER, width: 1.0, radius: 8.into() },
+        ..Default::default()
+    }
 }
